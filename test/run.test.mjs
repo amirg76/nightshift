@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { tmpProject, cleanup, join, fakeClaude, setFakeExit } from './helpers.mjs';
-import { runJob } from '../lib/run.mjs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
+import { tmpProject, cleanup, join, fakeClaude, fakeClaudeShim, setFakeExit, REPO } from './helpers.mjs';
+import { runJob, validateSpec, mcpProblem } from '../lib/run.mjs';
 import * as circuit from '../lib/circuit.mjs';
 
 // Local loopback is always reachable, so the network gate passes instantly in tests.
@@ -92,4 +92,84 @@ test('PAUSE file stops everything; tamper gate stops everything', async () => {
       assert.equal(existsSync(join(dir, '.nightshift', 'agent.log')), false, 'never launched');
     });
   } finally { delete process.env.NIGHTSHIFT_CLAUDE_BIN; cleanup(dir); }
+});
+
+// jobs.<job>.mcpConfig (8.12.2026): the file is passed as --mcp-config; a missing file stops the run before
+// launch; a value with shell characters is refused by validation.
+const commitCfg = async (dir, files) => {
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('git', ['add', ...files], { cwd: dir }); execFileSync('git', ['commit', '-q', '-m', 'cfg'], { cwd: dir });
+};
+
+// Each mcp test runs claude through both launch paths: a .mjs bin, and the Windows shim that goes through
+// cmd.exe (INCIDENTS.md #5). The file sits in a directory with a space, under the protected .claude/.
+const mcpArgReachesClaude = async (kind, bin) => {
+  const dir = tmpProject(`run-mcp-${kind}`);
+  process.env.NIGHTSHIFT_CLAUDE_BIN = bin(dir);
+  try {
+    await withServer(async port => {
+      mkdirSync(join(dir, '.claude', 'a b'), { recursive: true });
+      writeFileSync(join(dir, '.claude', 'a b', 'mcp.json'), '{"mcpServers":{}}');
+      writeFileSync(join(dir, 'nightshift.config.json'), JSON.stringify({ net: { ...net, port }, jobs: { daily: { prompt: 'prompts/job.md', mcpConfig: '.claude/a b/mcp.json' } } }));
+      await commitCfg(dir, ['nightshift.config.json', '.claude/a b/mcp.json']);
+      assert.equal(await runJob(dir, 'daily'), 0);
+      // fake claude prints argv joined by spaces, then " | prompt=": the absolute path must arrive whole.
+      assert.ok(readFileSync(join(dir, '.nightshift', 'agent.log'), 'utf8').includes(`--mcp-config ${join(dir, '.claude', 'a b', 'mcp.json')} | prompt=`));
+    });
+  } finally { delete process.env.NIGHTSHIFT_CLAUDE_BIN; cleanup(dir); }
+};
+
+test('jobs.<job>.mcpConfig reaches claude as one absolute --mcp-config argument (.mjs bin)', () => mcpArgReachesClaude('script', fakeClaude));
+test('jobs.<job>.mcpConfig reaches claude as one absolute --mcp-config argument (shell shim)', () => mcpArgReachesClaude('shim', fakeClaudeShim));
+
+const neverLaunched = (dir) => {
+  const agentLog = join(dir, '.nightshift', 'agent.log');
+  return !existsSync(agentLog) || !/fake claude ran/.test(readFileSync(agentLog, 'utf8'));
+};
+
+test('a missing mcpConfig file aborts before the gates, with an alert, without launching claude', async () => {
+  const dir = tmpProject('run-mcp-missing');
+  process.env.NIGHTSHIFT_CLAUDE_BIN = fakeClaude(dir);
+  try {
+    writeFileSync(join(dir, 'nightshift.config.json'), JSON.stringify({ jobs: { daily: { prompt: 'prompts/job.md', mcpConfig: '.claude/nope.json' } } }));
+    await commitCfg(dir, ['nightshift.config.json']);
+    assert.equal(await runJob(dir, 'daily'), 1);
+    assert.match(readFileSync(join(dir, '.nightshift', 'log.txt'), 'utf8'), /daily ABORT MCP CONFIG MISSING/);
+    assert.match(readFileSync(join(dir, 'ALERTS.md'), 'utf8'), /MCP CONFIG MISSING/);
+    assert.ok(neverLaunched(dir), 'never launched');
+  } finally { delete process.env.NIGHTSHIFT_CLAUDE_BIN; cleanup(dir); }
+});
+
+test('an mcpConfig outside the protected paths is refused: the tamper gate could not see it changed', async () => {
+  const dir = tmpProject('run-mcp-unprotected');
+  process.env.NIGHTSHIFT_CLAUDE_BIN = fakeClaude(dir);
+  try {
+    writeFileSync(join(dir, 'mcp.json'), '{"mcpServers":{}}');
+    writeFileSync(join(dir, 'nightshift.config.json'), JSON.stringify({ jobs: { daily: { prompt: 'prompts/job.md', mcpConfig: 'mcp.json' } } }));
+    await commitCfg(dir, ['nightshift.config.json', 'mcp.json']);
+    assert.equal(await runJob(dir, 'daily'), 1);
+    assert.match(readFileSync(join(dir, '.nightshift', 'log.txt'), 'utf8'), /daily ABORT mcpConfig must be under a protected path/);
+    assert.ok(neverLaunched(dir), 'never launched');
+  } finally { delete process.env.NIGHTSHIFT_CLAUDE_BIN; cleanup(dir); }
+});
+
+test('mcpProblem: outside the project, or a root with "%", is refused', () => {
+  const cfg = { protected: ['.claude/', 'CLAUDE.md'] };
+  const root = join(REPO, '.tmp-test', 'no-such-root');
+  assert.match(mcpProblem(root, cfg, { mcpConfig: '../elsewhere/.claude/x.json' }), /must be inside the project/);
+  assert.match(mcpProblem(join(REPO, 'a%PATH%b'), cfg, { mcpConfig: '.claude/x.json' }), /contains "%"/);
+  assert.match(mcpProblem(root, cfg, { mcpConfig: 'CLAUDE.md.json' }), /under a protected path/, 'a file name is matched exactly, not as a prefix');
+  assert.match(mcpProblem(root, cfg, { mcpConfig: '.claude/x.json' }), /MCP CONFIG MISSING/, 'covered, so only existence is left');
+  assert.equal(mcpProblem(root, cfg, {}), null);
+});
+
+test('validateSpec refuses an mcpConfig a shell could interpret, and odd Windows path shapes', () => {
+  const cfg = { claude: { permissionMode: 'acceptEdits' } };
+  const ok = (v) => validateSpec({ prompt: 'p.md', mcpConfig: v }, cfg).length === 0;
+  for (const good of ['C:/project/.claude/mcp/browser.json', 'C:\\x\\mcp.json', '.claude/mcp/browser.json', '..\\x\\mcp.json', 'a b/c.json']) {
+    assert.equal(ok(good), true, good);
+  }
+  const bad = ['a&b.json', '%TEMP%.json', 'x.json & calc', 'x.js', '"q".json', 'a|b.json', 'a^b.json', 'a$b.json', 'a;b.json', 'a!b.json', "a'b.json", 'a`b.json', 'a\nb.json', 'x.json\n',
+    '\\\\host\\share\\x.json', '//host/x.json', '/x.json', 'C:x.json', 'a:b.json', 'x.json:y.json', 'a'.repeat(256) + '.json', '', 42, null, ['x.json']];
+  for (const v of bad) assert.equal(ok(v), false, JSON.stringify(v));
 });

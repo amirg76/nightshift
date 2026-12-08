@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **`jobs.<job>.mcpConfig`.** A job can give `claude` its own MCP servers (`--mcp-config`). The first user was
+  a daily browser scan: its launcher `.cmd` carried the flag, but the scheduled task ran nightshift, so the fix
+  never reached the scheduled run. The file names programs to start, so it is treated as code: it must sit
+  under a protected path (the tamper gate checks it before and after every run), and a missing or unprotected
+  file, or a path with `%` (cmd.exe expands it even in quotes), stops the run before the gates with an alert.
+  The value is validated to a plain ASCII path — no shell characters, UNC shares, drive-relative `X:name` or
+  stream suffixes. Tested through the Windows shim path as well as a `.mjs` bin.
+
 - **Docs held to the code by a test.** `test/docs.test.mjs` fails CI when the README's test count, drill count
   or command list drifts from the code, or when a config key is documented but unknown (or known but
   undocumented). Its first run found two stale claims: "57 tests" (61) and `allowAgentCommits` missing from
